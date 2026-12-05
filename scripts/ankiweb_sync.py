@@ -1,23 +1,19 @@
 #!/usr/bin/env python3
-"""Add cards from CSV files to an AnkiWeb account.
+"""Add notes from CSV or JSON files to an AnkiWeb account.
 
 Flow:
   1. Log in to AnkiWeb with ANKIWEB_USER / ANKIWEB_PASS.
   2. Create an empty local collection and fully *download* the account's
      collection into it (this script never does a full upload, so it cannot
      overwrite what is on AnkiWeb).
-  3. Add the notes from the given CSV files. Each note gets a GUID derived from
-     deck + note type + first field, so running the same file twice does not
-     create duplicates.
+  3. Add the notes from the given files. Notes that already exist are skipped
+     (same note type and same first two fields, e.g. word + gloss).
   4. Do a normal (incremental) sync, which uploads only the new notes.
 
-CSV format (header row required, UTF-8):
-  deck,front,back,tags,type
-    deck  - deck name, "::" for subdecks (created if missing)
-    front - front side / cloze text (HTML allowed)
-    back  - back side / "Back Extra" for cloze (optional)
-    tags  - space-separated tags (optional)
-    type  - basic (default) | reverse | typing | cloze (optional)
+File formats are documented in README.md:
+  *.csv   simple cards: deck,front,back,tags,type (basic|reverse|typing|cloze)
+  *.json  any note type, fields given by name:
+          {"deck": "Eesti", "notes": [{"type": "sõna", "sona": "...", ...}]}
 """
 
 from __future__ import annotations
@@ -25,113 +21,233 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import os
+import re
 import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from anki import sync_pb2
 from anki.collection import Collection
+from anki.notes import Note as AnkiNote
 from anki.stdmodels import StockNotetypeKind, _get_stock_notetype
 
 ChangesRequired = sync_pb2.SyncCollectionResponse.ChangesRequired
 
-# card type -> (note type name, stock kind used if the note type is missing)
-NOTE_TYPES = {
+# CSV "type" -> (note type name, stock kind used if that note type is missing)
+CSV_TYPES = {
     "basic": ("Basic", StockNotetypeKind.KIND_BASIC),
     "reverse": ("Basic (and reversed card)", StockNotetypeKind.KIND_BASIC_AND_REVERSED),
     "typing": ("Basic (type in the answer)", StockNotetypeKind.KIND_BASIC_TYPING),
     "cloze": ("Cloze", StockNotetypeKind.KIND_CLOZE),
 }
+JSON_RESERVED = {"type", "deck", "tags"}
 DEFAULT_TAG = "ankiweb-proxy"
 
 
 @dataclass
-class Card:
-    source: str
-    line: int
+class Note:
+    where: str  # "file:line" or "file#index", for messages
     deck: str
-    front: str
-    back: str = ""
+    notetype: str
+    # CSV: positional values. JSON: {field name as written in the file: value}.
+    fields: list[str] | dict[str, str]
     tags: list[str] = field(default_factory=list)
-    type: str = "basic"
+    stock: int | None = None  # create this stock note type if `notetype` is missing
 
-    @property
-    def guid(self) -> str:
-        key = f"{self.deck}\x1f{self.type}\x1f{self.front}".encode()
-        return "awp" + hashlib.sha256(key).hexdigest()[:20]
+    def label(self) -> str:
+        first = self.fields[0] if isinstance(self.fields, list) else next(iter(self.fields.values()), "")
+        return f"[{self.deck}] {self.notetype}: {first[:60]!r}"
 
 
-def read_cards(paths: list[Path], default_deck: str) -> list[Card]:
-    cards: list[Card] = []
+def norm(name: str) -> str:
+    """Field-name key: no accents, no case, letters/digits only (sona == Sõna)."""
+    s = unicodedata.normalize("NFKD", name)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^0-9a-z]", "", s.lower())
+
+
+def to_text(value) -> str:
+    if value is None or value is False:
+        return ""
+    if value is True:
+        return "1"
+    if isinstance(value, (int, float, str)):
+        return str(value).strip()
+    raise ValueError(f"unsupported value {value!r} (use text, numbers or true/false)")
+
+
+# --------------------------------------------------------------------------- reading
+
+
+def read_csv(path: Path, default_deck: str, errors: list[str]) -> list[Note]:
+    notes: list[Note] = []
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames or "front" not in reader.fieldnames:
+            errors.append(f"{path}: header row with at least a 'front' column is required")
+            return notes
+        for row in reader:
+            where = f"{path}:{reader.line_num}"
+            get = lambda k: (row.get(k) or "").strip()  # noqa: E731
+            front, ctype = get("front"), (get("type") or "basic").lower()
+            if not front:
+                errors.append(f"{where}: empty 'front'")
+                continue
+            if ctype not in CSV_TYPES:
+                errors.append(f"{where}: unknown type {ctype!r} (use {', '.join(CSV_TYPES)})")
+                continue
+            if ctype == "cloze" and "{{c" not in front:
+                errors.append(f"{where}: cloze card needs {{{{c1::...}}}} in 'front'")
+                continue
+            name, stock = CSV_TYPES[ctype]
+            notes.append(
+                Note(where, get("deck") or default_deck, name, [front, get("back")], get("tags").split(), stock)
+            )
+    return notes
+
+
+def read_json(path: Path, default_deck: str, errors: list[str]) -> list[Note]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as e:
+        errors.append(f"{path}: invalid JSON: {e}")
+        return []
+    if isinstance(data, list):
+        data = {"notes": data}
+    if not isinstance(data, dict) or not isinstance(data.get("notes"), list):
+        errors.append(f'{path}: expected {{"deck": ..., "notes": [...]}}')
+        return []
+    file_deck = data.get("deck") or default_deck
+    notes: list[Note] = []
+    for i, raw in enumerate(data["notes"]):
+        where = f"{path}#{i}"
+        if not isinstance(raw, dict) or not raw.get("type"):
+            errors.append(f"{where}: each note needs a 'type' (the note type name)")
+            continue
+        tags = raw.get("tags") or []
+        if isinstance(tags, str):
+            tags = tags.split()
+        try:
+            fields = {k: to_text(v) for k, v in raw.items() if k not in JSON_RESERVED}
+        except ValueError as e:
+            errors.append(f"{where}: {e}")
+            continue
+        if not any(fields.values()):
+            errors.append(f"{where}: all fields are empty")
+            continue
+        notes.append(Note(where, raw.get("deck") or file_deck, str(raw["type"]), fields, [str(t) for t in tags]))
+    return notes
+
+
+def read_notes(paths: list[Path], default_deck: str) -> list[Note]:
+    notes: list[Note] = []
     errors: list[str] = []
     for path in paths:
-        with path.open(newline="", encoding="utf-8-sig") as fh:
-            reader = csv.DictReader(fh)
-            if not reader.fieldnames or "front" not in reader.fieldnames:
-                errors.append(f"{path}: header row with at least a 'front' column is required")
-                continue
-            for row in reader:
-                line = reader.line_num
-                get = lambda k: (row.get(k) or "").strip()  # noqa: E731
-                front, ctype = get("front"), (get("type") or "basic").lower()
-                if not front:
-                    errors.append(f"{path}:{line}: empty 'front'")
-                    continue
-                if ctype not in NOTE_TYPES:
-                    errors.append(f"{path}:{line}: unknown type {ctype!r} (use {', '.join(NOTE_TYPES)})")
-                    continue
-                if ctype == "cloze" and "{{c" not in front:
-                    errors.append(f"{path}:{line}: cloze card needs {{{{c1::...}}}} in 'front'")
-                    continue
-                cards.append(
-                    Card(
-                        source=str(path),
-                        line=line,
-                        deck=get("deck") or default_deck,
-                        front=front,
-                        back=get("back"),
-                        tags=get("tags").split(),
-                        type=ctype,
-                    )
-                )
+        if path.suffix.lower() == ".json":
+            notes += read_json(path, default_deck, errors)
+        elif path.suffix.lower() == ".csv":
+            notes += read_csv(path, default_deck, errors)
+        else:
+            errors.append(f"{path}: only .csv and .json files are supported")
     if errors:
         raise SystemExit("Invalid card files:\n  " + "\n  ".join(errors))
-    return cards
+    return notes
 
 
-def notetype_for(col: Collection, ctype: str) -> dict:
-    name, kind = NOTE_TYPES[ctype]
-    nt = col.models.by_name(name)
-    if nt is None:
-        print(f"Note type {name!r} not found, creating it")
-        nt = _get_stock_notetype(col, kind)
-        nt["name"] = name
-        col.models.add_dict(nt)
-        nt = col.models.by_name(name)
+# --------------------------------------------------------------------------- collection
+
+
+def print_notetypes(col: Collection) -> None:
+    print("Note types in this collection (name: fields):")
+    for nt in sorted(col.models.all(), key=lambda m: m["name"].lower()):
+        print(f"  {nt['name']}: {', '.join(f['name'] for f in nt['flds'])}")
+
+
+def find_notetype(col: Collection, note: Note) -> dict | None:
+    nt = col.models.by_name(note.notetype)
+    if nt is None:  # tolerate case/accent differences: "sona" finds "Sõna"
+        matches = [m for m in col.models.all() if norm(m["name"]) == norm(note.notetype)]
+        if len(matches) == 1:
+            nt = matches[0]
+    if nt is None and note.stock is not None:
+        print(f"Note type {note.notetype!r} not found, creating it")
+        stock = _get_stock_notetype(col, note.stock)
+        stock["name"] = note.notetype
+        col.models.add_dict(stock)
+        nt = col.models.by_name(note.notetype)
     return nt
 
 
-def add_cards(col: Collection, cards: list[Card]) -> tuple[int, int]:
+def build_note(col: Collection, note: Note) -> AnkiNote:
+    """Turn a Note into an unsaved Anki note, or raise ValueError."""
+    nt = find_notetype(col, note)
+    if nt is None:
+        raise ValueError(f"note type {note.notetype!r} does not exist in the collection")
+    anki_note = col.new_note(nt)
+    names = [f["name"] for f in nt["flds"]]
+    if isinstance(note.fields, list):
+        for i, value in enumerate(note.fields[: len(names)]):
+            anki_note.fields[i] = value
+    else:
+        index = {norm(n): i for i, n in enumerate(names)}
+        unknown = [k for k in note.fields if norm(k) not in index]
+        if unknown:
+            raise ValueError(
+                f"field(s) {', '.join(unknown)} not in note type {nt['name']!r} "
+                f"(its fields: {', '.join(names)})"
+            )
+        for key, value in note.fields.items():
+            anki_note.fields[index[norm(key)]] = value
+    if not anki_note.fields[0]:
+        raise ValueError(f"first field {names[0]!r} is empty")
+    # Identity = note type + first two fields (word + gloss), so several senses
+    # of one word, which share the first field, are separate notes.
+    key = "\x1f".join([note.deck, nt["name"], *anki_note.fields[:2]]).encode()
+    anki_note.guid = "awp" + hashlib.sha256(key).hexdigest()[:20]
+    anki_note.tags = [*note.tags, DEFAULT_TAG]
+    return anki_note
+
+
+def is_duplicate(col: Collection, anki_note: AnkiNote) -> bool:
+    """Same note type and same first two fields as an existing note (e.g. one
+    added from desktop Anki)."""
+    key = anki_note.fields[:2]
+    rows = col.db.list("select flds from notes where mid = ?", anki_note.mid)
+    return any(flds.split("\x1f")[:2] == key for flds in rows)
+
+
+def add_notes(col: Collection, notes: list[Note]) -> tuple[int, int]:
+    built: list[tuple[Note, AnkiNote]] = []
+    errors: list[str] = []
+    for note in notes:
+        try:
+            built.append((note, build_note(col, note)))
+        except ValueError as e:
+            errors.append(f"{note.where}: {e}")
+    if errors:  # all-or-nothing: nothing is added, nothing is uploaded
+        raise SystemExit("Cannot add notes, nothing was uploaded:\n  " + "\n  ".join(errors))
+
     added = skipped = 0
-    for card in cards:
-        if col.db.scalar("select id from notes where guid = ?", card.guid):
-            print(f"  skip (already in collection): {card.source}:{card.line} {card.front[:60]!r}")
-            skipped += 1
+    for note, anki_note in built:
+        if col.db.scalar("select id from notes where guid = ?", anki_note.guid):
+            reason = "added before by this tool"
+        elif is_duplicate(col, anki_note):
+            reason = "a note of this type with the same first two fields exists"
+        else:
+            col.add_note(anki_note, col.decks.id(note.deck, create=True))
+            print(f"  add  {note.label()}")
+            added += 1
             continue
-        nt = notetype_for(col, card.type)
-        note = col.new_note(nt)
-        note.guid = card.guid
-        note.fields[0] = card.front
-        if len(note.fields) > 1:
-            note.fields[1] = card.back
-        note.tags = [*card.tags, DEFAULT_TAG]
-        deck_id = col.decks.id(card.deck, create=True)
-        col.add_note(note, deck_id)
-        print(f"  add  [{card.deck}] {card.front[:60]!r}")
-        added += 1
+        print(f"  skip {note.label()} ({reason})")
+        skipped += 1
     return added, skipped
+
+
+# --------------------------------------------------------------------------- sync
 
 
 def sync(col: Collection, auth, *, allow_full_download: bool):
@@ -155,21 +271,21 @@ def sync(col: Collection, auth, *, allow_full_download: bool):
             "Sync once from an Anki app first; this tool never uploads a whole collection."
         )
     raise SystemExit(
-        f"AnkiWeb requested a full sync ({ChangesRequired.Name(req)}) after cards were added. "
+        f"AnkiWeb requested a full sync ({ChangesRequired.Name(req)}) after notes were added. "
         "Nothing was uploaded. Sync your Anki apps, then re-run."
     )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("files", nargs="+", type=Path, help="CSV files with cards")
-    ap.add_argument("--default-deck", default="Default", help="deck for rows without a 'deck' value")
+    ap.add_argument("files", nargs="+", type=Path, help="CSV or JSON files with notes")
+    ap.add_argument("--default-deck", default="Default", help="deck for notes that name none")
     ap.add_argument("--check", action="store_true", help="only validate the files, do not contact AnkiWeb")
-    ap.add_argument("--dry-run", action="store_true", help="download and add cards locally, but do not upload")
+    ap.add_argument("--dry-run", action="store_true", help="download and add notes locally, but do not upload")
     args = ap.parse_args()
 
-    cards = read_cards(args.files, args.default_deck)
-    print(f"Read {len(cards)} card(s) from {len(args.files)} file(s)")
+    notes = read_notes(args.files, args.default_deck)
+    print(f"Read {len(notes)} note(s) from {len(args.files)} file(s)")
     if args.check:
         return
 
@@ -184,15 +300,17 @@ def main() -> None:
             auth = col.sync_login(username=user, password=password, endpoint=None)
             sync(col, auth, allow_full_download=True)
             print(f"Collection has {col.note_count()} note(s)")
+            if args.dry_run:
+                print_notetypes(col)
 
-            added, skipped = add_cards(col, cards)
-            print(f"Added {added}, skipped {skipped} duplicate(s)")
-            if added and not args.dry_run:
+            added, skipped = add_notes(col, notes)
+            print(f"Added {added}, skipped {skipped} existing")
+            if args.dry_run:
+                print("Dry run: nothing uploaded")
+            elif added:
                 print("Uploading changes to AnkiWeb...")
                 sync(col, auth, allow_full_download=False)
                 print("Done. Sync your Anki apps to see the new cards.")
-            elif args.dry_run:
-                print("Dry run: nothing uploaded")
         finally:
             col.close()
 

@@ -4,10 +4,11 @@ on:
   push:
     paths:
       - "cards/inbox/*.csv"
+      - "cards/inbox/*.json"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Download and add cards locally, but do not upload"
+        description: "Download and add cards locally (and list note types), but do not upload"
         type: boolean
         default: false
 
@@ -38,7 +39,7 @@ jobs:
         id: files
         run: |
           shopt -s nullglob
-          files=(cards/inbox/*.csv)
+          files=(cards/inbox/*.csv cards/inbox/*.json)
           echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
           echo "list=${files[*]}" >> "$GITHUB_OUTPUT"
           echo "Found ${#files[@]} file(s): ${files[*]}"

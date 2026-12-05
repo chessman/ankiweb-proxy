@@ -1,59 +1,198 @@
 # ankiweb-proxy
 
-Add Anki cards to your AnkiWeb account by committing CSV files. A GitHub Actions
-workflow logs in to AnkiWeb, adds the cards and syncs them up. Your Anki apps
-get them on their next sync.
+Add Anki notes to your AnkiWeb account by committing files to this repo. A
+GitHub Actions workflow logs in to AnkiWeb, adds the notes and syncs them up.
+Your Anki apps get them on their next sync. No desktop Anki or AnkiConnect is
+needed.
+
+- [Setup](#setup-once)
+- [Adding cards via GitHub Actions](#adding-cards-via-github-actions)
+- [Card formats](#card-formats): [CSV](#csv-simple-cards), [JSON](#json-any-note-type), [`sõna`](#sõna-notes-estonian-vocabulary), [`rektsioon`](#rektsioon-notes)
+- [Safety](#safety)
 
 ## Setup (once)
 
-1. In the repo, open **Settings → Secrets and variables → Actions** and add:
+1. In the repo, open **Settings → Secrets and variables → Actions → Secrets**
+   and add two *repository secrets*:
    - `ANKIWEB_USER`: your AnkiWeb email
    - `ANKIWEB_PASS`: your AnkiWeb password
-2. Make sure your account already has a collection on AnkiWeb: you've synced
-   at least once from Anki desktop, AnkiMobile or AnkiDroid.
+2. Your account must already have a collection on AnkiWeb: you've synced at
+   least once from Anki desktop, AnkiMobile or AnkiDroid.
 
-## Adding cards
+## Adding cards via GitHub Actions
 
-Put a CSV file in `cards/inbox/` and push. The **Upload cards to AnkiWeb**
-workflow runs, uploads the cards, and moves the file to `cards/done/<date>/`.
+The workflow is `.github/workflows/upload-cards.yml` (**Upload cards to
+AnkiWeb**). It reads every `*.csv` and `*.json` file in `cards/inbox/`.
+
+### Automatic: push a file
+
+1. Create a file in `cards/inbox/`, for example `cards/inbox/2026-12-05-words.json`.
+2. Commit and push it, to `main` or any other branch.
+3. The push starts the workflow, which uploads the notes and then moves the
+   file to `cards/done/<date>/` in a commit of its own. Pull afterwards.
+
+Pushes that don't change anything in `cards/inbox/` don't start the workflow.
+To push an inbox file *without* uploading it, put `[skip ci]` in the commit
+message.
+
+### Manual: Run workflow
+
+**Actions → Upload cards to AnkiWeb → Run workflow** uploads whatever is in
+`cards/inbox/` on the chosen branch. Tick **dry run** to check a batch first.
+A dry run:
+
+- downloads your collection and adds the notes to a throwaway copy
+- prints every note type in your collection with its fields, which is handy
+  for writing JSON
+- reports errors such as unknown note types or field names
+- uploads nothing and leaves the file in the inbox
+
+The same thing can be started from the command line:
+
+```sh
+gh api -X POST repos/OWNER/ankiweb-proxy/actions/workflows/upload-cards.yml/dispatches \
+  -f ref=main -F 'inputs[dry_run]=true'
+```
+
+### What a run does
+
+1. Logs in and downloads your whole collection (a full **download**, never an
+   upload).
+2. Validates every note in every file. If any note has an error, nothing is
+   added and nothing is uploaded.
+3. Adds the notes, skipping ones that already exist (see [Safety](#safety)).
+   Decks are created if missing. Every note gets the tag `ankiweb-proxy`.
+4. Syncs the new notes up, then moves the files to `cards/done/`.
+
+Media (images, audio) isn't uploaded yet.
+
+## Card formats
+
+Files are UTF-8. Field values may contain HTML.
+
+### CSV: simple cards
+
+For quick cards using Anki's built-in note types. Header row required; only
+`front` is required.
 
 ```csv
 deck,front,back,tags,type
+Geography,What is the capital of Estonia?,Tallinn,geography,basic
 Estonian::Words,tere,hello,greetings,reverse
-Geography,What is the capital of Estonia?,Tallinn,,basic
 Geography,"The {{c1::Baltic}} Sea borders Estonia.",,,cloze
 ```
 
-| column | required | meaning |
-|--------|----------|---------|
-| `front` | yes | front side, or cloze text for `cloze` (HTML allowed) |
-| `back`  | no  | back side, or "Back Extra" for `cloze` |
-| `deck`  | no  | deck name, `::` for subdecks; created if missing (default `Default`) |
-| `tags`  | no  | space-separated tags; `ankiweb-proxy` is always added |
-| `type`  | no  | `basic` (default), `reverse`, `typing`, `cloze` |
+| column  | meaning |
+|---------|---------|
+| `front` | front side; for `cloze`, the text with `{{c1::...}}` |
+| `back`  | back side; for `cloze`, the *Back Extra* field |
+| `deck`  | deck name, `::` for subdecks (default `Default`) |
+| `tags`  | space-separated tags |
+| `type`  | `basic` (default) → *Basic*; `reverse` → *Basic (and reversed card)*; `typing` → *Basic (type in the answer)*; `cloze` → *Cloze* |
 
-See `cards/example.csv`. Files outside `cards/inbox/` are never uploaded.
+If your collection lacks the built-in note type (for example because it has a
+localized name), it is created with that English name.
 
-You can also start the workflow from the **Actions** tab (**Run workflow**),
-with an optional *dry run* that downloads your collection and adds the cards
-locally without uploading anything.
+### JSON: any note type
+
+For your own note types. Fields are given by name.
+
+```json
+{
+  "deck": "Eesti",
+  "notes": [
+    {"type": "sõna", "sona": "kehtestama", "vene": "вводить, устанавливать", "tags": ["allikas::töö"]}
+  ]
+}
+```
+
+- `deck`, at the top or per note: deck name (default `Default`).
+- `type`, required per note: note type name. It must already exist in your
+  collection (custom note types are never created).
+- `tags`, optional per note: list or space-separated string.
+- Every other key is a field of that note type.
+
+**Name matching** ignores case, accents and punctuation, so `sona` matches
+`Sõna`, `markus` matches `Märkus`, and `lauseVene` matches `LauseVene`. A key
+that matches no field is an error; the message lists the note type's real
+fields. Fields you leave out stay empty. The first field must not be empty.
+
+**Values:** text or numbers. `true` becomes `1`; `false` and `null` become
+empty.
+
+A bare list `[{...}, {...}]` also works. Files produced by the
+`estonian-anki` skill's `build.py` (`batches/*.build.json`) have this shape
+and can be dropped into `cards/inbox/` as they are.
+
+### `sõna` notes (Estonian vocabulary)
+
+One sense of one Estonian word, prompted from Russian. Written by the
+`estonian-anki` skill. Fields:
+
+| key | written by | meaning |
+|-----|------------|---------|
+| `sona`      | you | Estonian lemma (first field; `sona` + `vene` identify the note) |
+| `vene`      | you | Russian gloss, one sense |
+| `vihje`     | you | 2–3 word cue that makes the Russian prompt unambiguous (sense, domain, typical object) |
+| `lause`     | you | example sentence, ≤12 words, target word inflected |
+| `lauseVene` | you | Russian translation of the sentence |
+| `markus`    | you | free note (optional) |
+| `passiivne` | you | `true` for recognise-only words (bureaucratic, legal, literary) |
+| `vormid`, `rektsioon`, `meta`, `lauseAuk` | `build.py` | computed from the lexicon; don't write by hand |
+
+```json
+{"deck": "Eesti", "notes": [
+  {"type": "sõna", "sona": "kehtestama",
+   "vene": "вводить, устанавливать", "vihje": "закон, налог",
+   "lause": "Riigikogu kehtestas uue maksu.",
+   "lauseVene": "Рийгикогу ввёл новый налог.",
+   "markus": "", "passiivne": false, "tags": []}
+]}
+```
+
+### `rektsioon` notes
+
+A cloze card for a word whose case government has to be learned. Hide the
+case *ending*, not the word, with exactly one `c1`.
+
+| key | meaning |
+|-----|---------|
+| `sona`  | the governing word |
+| `tekst` | sentence with the ending clozed: `Ta suhtub oma töö{{c1::sse}} väga tõsiselt.` |
+| `vene`  | Russian meaning, with the government: `относиться к чему-л.` |
+| `markus`| free note (optional) |
+
+```json
+{"deck": "Eesti", "notes": [
+  {"type": "rektsioon", "sona": "suhtuma",
+   "tekst": "Ta suhtub oma töö{{c1::sse}} väga tõsiselt.",
+   "vene": "относиться к чему-л.", "markus": ""}
+]}
+```
+
+The exact field names of `sõna` and `rektsioon` come from your collection; run
+a dry run to see them.
 
 ## Safety
 
-- The script only ever **downloads** a full collection. It never does a full
-  upload, so it can't overwrite your AnkiWeb collection. If AnkiWeb asks for
-  a full sync after the cards are added, the run stops without uploading.
-- Each card gets a stable ID made from deck + type + front, so a file that
-  is uploaded twice doesn't create duplicates. To change a card that was
-  already uploaded, edit it in Anki; changing the CSV won't update it.
-- Only one run syncs at a time. Avoid editing in Anki at the exact moment
-  a run is syncing.
-- Media (images and audio) isn't uploaded yet.
+- **Never overwrites AnkiWeb.** The script only ever downloads a full
+  collection. If AnkiWeb asks for a full sync after notes are added, the run
+  stops without uploading.
+- **No duplicates.** A note is skipped if a note of the same type with the
+  same first two fields already exists, e.g. the same word *and* gloss. This
+  catches notes added from desktop Anki too, while several senses of one word
+  (same `sona`, different `vene`) can still coexist.
+- **Edits don't propagate.** Changing a file that was already uploaded
+  doesn't update the note; edit it in Anki.
+- **One run at a time.** Runs are queued. Avoid editing in Anki at the exact
+  moment a run is syncing.
+- **Secrets** are only passed to workflow runs, never to pull requests from
+  forks.
 
 ## Local use
 
 ```sh
 pip install -r requirements.txt
-python scripts/ankiweb_sync.py --check cards/inbox/*.csv   # validate only
-ANKIWEB_USER=... ANKIWEB_PASS=... python scripts/ankiweb_sync.py cards/inbox/*.csv
+python scripts/ankiweb_sync.py --check cards/inbox/*      # validate files only
+ANKIWEB_USER=... ANKIWEB_PASS=... python scripts/ankiweb_sync.py --dry-run cards/inbox/*
 ```

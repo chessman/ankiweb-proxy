@@ -228,7 +228,7 @@ def is_duplicate(col: Collection, anki_note: AnkiNote) -> bool:
     return False
 
 
-def add_notes(col: Collection, notes: list[Note]) -> tuple[int, int]:
+def add_notes(col: Collection, notes: list[Note], quiet: bool = False) -> tuple[int, int]:
     built: list[tuple[Note, AnkiNote]] = []
     errors: list[str] = []
     for note in notes:
@@ -247,10 +247,12 @@ def add_notes(col: Collection, notes: list[Note]) -> tuple[int, int]:
             reason = "an equal note already exists"
         else:
             col.add_note(anki_note, col.decks.id(note.deck, create=True))
-            print(f"  add  {note.label()}")
+            if not quiet:
+                print(f"  add  {note.label()}")
             added += 1
             continue
-        print(f"  skip {note.label()} ({reason})")
+        if not quiet:
+            print(f"  skip {note.label()} ({reason})")
         skipped += 1
     return added, skipped
 
@@ -289,6 +291,7 @@ def main() -> None:
     ap.add_argument("files", nargs="+", type=Path, help="CSV or JSON files with notes")
     ap.add_argument("--default-deck", default="Default", help="deck for notes that name none")
     ap.add_argument("--check", action="store_true", help="only validate the files, do not contact AnkiWeb")
+    ap.add_argument("--quiet", action="store_true", help="don't print note contents (counts only)")
     ap.add_argument("--dry-run", action="store_true", help="download and add notes locally, but do not upload")
     args = ap.parse_args()
 
@@ -311,7 +314,7 @@ def main() -> None:
             if args.dry_run:
                 print_notetypes(col)
 
-            added, skipped = add_notes(col, notes)
+            added, skipped = add_notes(col, notes, args.quiet)
             print(f"Added {added}, skipped {skipped} existing")
             if args.dry_run:
                 print("Dry run: nothing uploaded")

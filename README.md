@@ -1,9 +1,9 @@
 # ankiweb-proxy
 
-Add Anki notes to your AnkiWeb account by committing files to this repo. A
-GitHub Actions workflow logs in to AnkiWeb, adds the notes and syncs them up.
-Your Anki apps get them on their next sync. No desktop Anki or AnkiConnect is
-needed.
+Add Anki notes to your AnkiWeb account from GitHub Actions. You pass the cards
+with the run; a workflow logs in to AnkiWeb, adds the notes and syncs them up.
+Your Anki apps get them on their next sync. Cards are not stored in the repo,
+and no desktop Anki or AnkiConnect is needed.
 
 - [Setup](#setup-once)
 - [Adding cards via GitHub Actions](#adding-cards-via-github-actions)
@@ -22,49 +22,67 @@ needed.
 ## Adding cards via GitHub Actions
 
 The workflow is `.github/workflows/upload-cards.yml` (**Upload cards to
-AnkiWeb**). It reads every `*.csv` and `*.json` file in `cards/inbox/`.
+AnkiWeb**). It only runs when started by hand or through the API, and takes
+two inputs:
 
-### Automatic: push a file
+| input | meaning |
+|-------|---------|
+| `cards`   | the cards, as [JSON or CSV](#card-formats). Text starting with `{` or `[` is read as JSON, anything else as CSV. |
+| `dry_run` | `true` to check without uploading (default `false`) |
 
-1. Create a file in `cards/inbox/`, for example `cards/inbox/2026-12-05-words.json`.
-2. Commit and push it, to `main` or any other branch.
-3. The push starts the workflow, which uploads the notes and then moves the
-   file to `cards/done/<date>/` in a commit of its own. Pull afterwards.
+### From the GitHub website
 
-Pushes that don't change anything in `cards/inbox/` don't start the workflow.
-To push an inbox file *without* uploading it, put `[skip ci]` in the commit
-message.
+**Actions → Upload cards to AnkiWeb → Run workflow**, paste the cards into
+**cards**, optionally tick **dry run**, and click **Run workflow**.
 
-### Manual: Run workflow
+### From the command line (this is what Claude uses)
 
-**Actions → Upload cards to AnkiWeb → Run workflow** uploads whatever is in
-`cards/inbox/` on the chosen branch. Tick **dry run** to check a batch first.
-A dry run:
+```sh
+# cards in a file
+gh api -X POST repos/OWNER/ankiweb-proxy/actions/workflows/upload-cards.yml/dispatches \
+  -f ref=main -F 'inputs[cards]=@batch.json' -f 'inputs[dry_run]=true'
+
+# cards inline
+gh api -X POST repos/OWNER/ankiweb-proxy/actions/workflows/upload-cards.yml/dispatches \
+  -f ref=main -f 'inputs[cards]={"deck":"Eesti","notes":[{"type":"sõna","sona":"tere","vene":"привет"}]}'
+```
+
+The call returns nothing on success; find the run with
+`gh api 'repos/OWNER/ankiweb-proxy/actions/runs?event=workflow_dispatch&per_page=1'`.
+
+### Dry run
+
+Do one before a big or unusual batch. A dry run:
 
 - downloads your collection and adds the notes to a throwaway copy
+- prints each note it would add or skip
 - prints every note type in your collection with its fields, which is handy
   for writing JSON
 - reports errors such as unknown note types or field names
-- uploads nothing and leaves the file in the inbox
-
-The same thing can be started from the command line:
-
-```sh
-gh api -X POST repos/OWNER/ankiweb-proxy/actions/workflows/upload-cards.yml/dispatches \
-  -f ref=main -F 'inputs[dry_run]=true'
-```
+- uploads nothing
 
 ### What a run does
 
 1. Logs in and downloads your whole collection (a full **download**, never an
    upload).
-2. Validates every note in every file. If any note has an error, nothing is
-   added and nothing is uploaded.
+2. Validates every note. If any note has an error, nothing is added and
+   nothing is uploaded.
 3. Adds the notes, skipping ones that already exist (see [Safety](#safety)).
    Decks are created if missing. Every note gets the tag `ankiweb-proxy`.
-4. Syncs the new notes up, then moves the files to `cards/done/`.
+4. Syncs the new notes up.
 
-Media (images, audio) isn't uploaded yet.
+A real run's log shows only counts, not card text. A dry run's log shows each
+note.
+
+### Limits and privacy
+
+- GitHub limits the inputs to about **64 KB** in total, roughly 100–200
+  `sõna` notes. Split bigger batches into several runs.
+- Nothing is committed, but the inputs of a run are stored with it, and in a
+  **public** repo anyone can open the Actions page and its logs. Make the
+  repo private if your cards include personal example sentences. Run logs are
+  deleted after 90 days by default.
+- Media (images, audio) isn't uploaded yet.
 
 ## Card formats
 
@@ -202,8 +220,8 @@ be rejected.
   has the same first field and the same value in every field the file sets.
   This also catches notes added from desktop Anki. Two senses of one word
   differ in `vene`, so both are added.
-- **Edits don't propagate.** Changing a file that was already uploaded
-  doesn't update the note; edit it in Anki.
+- **Edits don't propagate.** Sending a changed version of a note that was
+  already uploaded adds a new note (the old one stays); fix notes in Anki.
 - **One run at a time.** Runs are queued. Avoid editing in Anki at the exact
   moment a run is syncing.
 - **Secrets** are only passed to workflow runs, never to pull requests from
@@ -213,6 +231,6 @@ be rejected.
 
 ```sh
 pip install -r requirements.txt
-python scripts/ankiweb_sync.py --check cards/inbox/*      # validate files only
-ANKIWEB_USER=... ANKIWEB_PASS=... python scripts/ankiweb_sync.py --dry-run cards/inbox/*
+python scripts/ankiweb_sync.py --check batch.json       # validate a file only
+ANKIWEB_USER=... ANKIWEB_PASS=... python scripts/ankiweb_sync.py --dry-run batch.json
 ```

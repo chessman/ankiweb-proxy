@@ -1,12 +1,13 @@
 name: Upload cards to AnkiWeb
 
+# Cards are passed with the run (the `cards` input); nothing is committed.
 on:
-  push:
-    paths:
-      - "cards/inbox/*.csv"
-      - "cards/inbox/*.json"
   workflow_dispatch:
     inputs:
+      cards:
+        description: "Cards as JSON or CSV (see README)"
+        type: string
+        required: true
       dry_run:
         description: "Download and add cards locally (and list note types), but do not upload"
         type: boolean
@@ -18,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write # to move uploaded files from cards/inbox to cards/done
+  contents: read
 
 jobs:
   upload:
@@ -35,43 +36,37 @@ jobs:
             -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
             "https://github.com/$GITHUB_REPOSITORY.git" .
 
-      - name: Find card files
-        id: files
-        run: |
-          shopt -s nullglob
-          files=(cards/inbox/*.csv cards/inbox/*.json)
-          echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
-          echo "list=${files[*]}" >> "$GITHUB_OUTPUT"
-          echo "Found ${#files[@]} file(s): ${files[*]}"
-
       - uses: actions/setup-python@v6
-        if: steps.files.outputs.count != '0'
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
-        if: steps.files.outputs.count != '0'
         run: pip install -r requirements.txt
 
+      - name: Write cards to a file
+        id: cards
+        env:
+          CARDS: ${{ inputs.cards }}
+        run: |
+          # JSON if it starts with { or [, otherwise CSV.
+          case "$(printf '%s' "$CARDS" | sed -e 's/^[[:space:]]*//' | head -c1)" in
+            "{"|"[") ext=json ;;
+            *) ext=csv ;;
+          esac
+          file="$RUNNER_TEMP/cards.$ext"
+          printf '%s\n' "$CARDS" > "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "Cards input: $(wc -c < "$file") bytes, read as $ext"
+
       - name: Upload to AnkiWeb
-        if: steps.files.outputs.count != '0'
         env:
           ANKIWEB_USER: ${{ secrets.ANKIWEB_USER }}
           ANKIWEB_PASS: ${{ secrets.ANKIWEB_PASS }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          python scripts/ankiweb_sync.py ${{ inputs.dry_run && '--dry-run' || '' }} ${{ steps.files.outputs.list }}
-
-      - name: Move uploaded files to cards/done
-        if: steps.files.outputs.count != '0' && !inputs.dry_run
-        run: |
-          dest="cards/done/$(date -u +%Y-%m-%d)"
-          mkdir -p "$dest"
-          for f in ${{ steps.files.outputs.list }}; do
-            git mv "$f" "$dest/$(date -u +%H%M%S)-$(basename "$f")"
-          done
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Uploaded cards to AnkiWeb (run ${{ github.run_id }})"
-          git pull --rebase origin "${GITHUB_REF_NAME}"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          if [ "$DRY_RUN" = true ]; then
+            python scripts/ankiweb_sync.py --dry-run "${{ steps.cards.outputs.file }}"
+          else
+            python scripts/ankiweb_sync.py --quiet "${{ steps.cards.outputs.file }}"
+          fi

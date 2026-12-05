@@ -23,7 +23,16 @@ jobs:
   upload:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # This repo uses the SHA-256 object format, which actions/checkout
+      # does not handle (it creates a SHA-1 repo), so clone directly.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git clone --depth 1 --branch "$GITHUB_REF_NAME" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+            "https://github.com/$GITHUB_REPOSITORY.git" .
 
       - name: Find card files
         id: files
@@ -34,7 +43,7 @@ jobs:
           echo "list=${files[*]}" >> "$GITHUB_OUTPUT"
           echo "Found ${#files[@]} file(s): ${files[*]}"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: steps.files.outputs.count != '0'
         with:
           python-version: "3.12"

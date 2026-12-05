@@ -55,7 +55,7 @@ The call returns nothing on success; find the run with
 Do one before a big or unusual batch. A dry run:
 
 - downloads your collection and adds the notes to a throwaway copy
-- prints each note it would add or skip
+- prints each note it would add, with all its fields (computed ones included), and each it would skip
 - prints every note type in your collection with its fields, which is handy
   for writing JSON
 - reports errors such as unknown note types or field names
@@ -67,7 +67,8 @@ Do one before a big or unusual batch. A dry run:
    upload).
 2. Validates every note. If any note has an error, nothing is added and
    nothing is uploaded.
-3. Adds the notes, skipping ones that already exist (see [Safety](#safety)).
+3. Fills computed fields (`Eesti sõna` notes, see [computed fields](#computed-fields)).
+   Adds the notes, skipping ones that already exist (see [Safety](#safety)).
    Decks are created if missing. Every note gets the tag `ankiweb-proxy`.
 4. Syncs the new notes up.
 
@@ -162,29 +163,62 @@ From the collection on AnkiWeb (as of the last dry run):
 ### `Eesti sõna` notes (Estonian vocabulary)
 
 One sense of one Estonian word, prompted from Russian. These are the notes
-the `estonian-anki` skill writes (`"type": "sõna"`).
+the `estonian-anki` skill writes (`"type": "sõna"`). You write the fields
+marked *input*; the workflow computes the rest.
 
-| key | written by | meaning |
-|-----|------------|---------|
-| `sona`      | you | Estonian lemma (first field) |
-| `vene`      | you | Russian gloss, one sense |
-| `vihje`     | you | 2–3 word cue that makes the Russian prompt unambiguous (sense, domain, typical object) |
-| `lause`     | you | example sentence, ≤12 words, target word inflected |
-| `lauseVene` | you | Russian translation of the sentence |
-| `markus`    | you | free note (optional) |
-| `passiivne` | you | `true` for recognise-only words (bureaucratic, legal, literary) |
-| `vormid`, `lauseAuk`, `rektsioon`, `meta` | `build.py` | computed from the lexicon by the skill; don't write by hand |
-| `heli`, `raske` | | audio / difficulty flag; not set by this tool |
+| field | key | filled by | meaning | example |
+|-------|-----|-----------|---------|---------|
+| Sõna      | `sona`      | input | Estonian lemma: dictionary form, `ma`-infinitive for verbs (first field) | `kuuluma` |
+| Vormid    | `vormid`    | **computed** | principal parts, see below | `kuuluma, kuuluda, kuulun` |
+| Vene      | `vene`      | input | Russian gloss, one sense | `принадлежать` |
+| Vihje     | `vihje`     | input | 2–3 word cue that makes the Russian prompt unambiguous: sense, domain, typical object | `кому-л., вещь` |
+| Lause     | `lause`     | input + **computed** | example sentence, ≤12 words, target word inflected; the target gets `<b>…</b>` | `See auto <b>kuulub</b> minu vennale.` |
+| LauseAuk  | `lauseAuk`  | **computed** | `Lause` with the bold word replaced by `____` | `See auto ____ minu vennale.` |
+| LauseVene | `lauseVene` | input | Russian translation of the sentence | `Эта машина принадлежит моему брату.` |
+| Rektsioon | `rektsioon` | input (optional) | case government, if it matters for the word | |
+| Märkus    | `markus`    | input (optional) | free note | |
+| Meta      | `meta`      | **computed** (partly) | `part of speech · tase CEFR · sagedus N` | `tegusõna · tase A2 · sagedus 21875` |
+| Heli      | `heli`      | not set | audio | |
+| Passiivne | `passiivne` | input (optional) | `true` for recognise-only words (bureaucratic, legal, literary) | |
+| Raske     | `raske`     | not set | difficulty flag | |
 
-Without the skill's `build.py`, the computed fields stay empty.
+#### Computed fields
+
+`scripts/enrich.py` fills these with the Vabamorf morphological analyser
+(`estnltk`), only when they're empty. A value given in the input always wins.
+
+- **Vormid**, principal parts:
+  - verbs: `ma`-infinitive, `da`-infinitive, present 1st person singular:
+    `kuuluma, kuuluda, kuulun`, `nägema, näha, näen`
+  - nouns, adjectives, etc.: nominative, genitive, partitive singular:
+    `inimene, inimese, inimest`, `uus, uue, uut`
+  - words that don't inflect: just the word (`kiiresti`)
+  - forms with variants are joined with `/`
+- **Lause**: if no word is bold yet, the first word whose lemma is `Sõna`
+  is wrapped in `<b>…</b>` (`Ma ei näinud teda.` → `Ma ei <b>näinud</b> teda.`).
+  If the analyser can't find it (irregular or ambiguous forms), mark the word
+  yourself with `<b>…</b>`.
+- **LauseAuk**: `Lause` with each `<b>…</b>` replaced by `____`.
+- **Meta**: only the part of speech (`tegusõna`, `nimisõna`, `omadussõna`,
+  `määrsõna`, `kaassõna`, `sidesõna`, `asesõna`, `arvsõna`, …). The CEFR
+  level (`tase`) and corpus frequency (`sagedus`) come from the
+  `estonian-anki` skill's lexicon files, which this repo doesn't have. Give
+  the full `meta` in the input if you have it.
+
+Not computed: `Rektsioon` (give it in the input when it matters), `Heli`,
+`Raske`, and the red highlighting of surprising forms in `Vormid` that the
+skill's `build.py` adds. Multi-word entries such as `aru saama` get no
+computed fields (a warning says so); write them in full.
+
+The dry run prints every field of every note it would add, so check
+computed values there before uploading.
 
 ```json
 {"deck": "Eesti", "notes": [
-  {"type": "sõna", "sona": "kehtestama",
-   "vene": "вводить, устанавливать", "vihje": "закон, налог",
-   "lause": "Riigikogu kehtestas uue maksu.",
-   "lauseVene": "Рийгикогу ввёл новый налог.",
-   "markus": "", "passiivne": false, "tags": []}
+  {"type": "sõna", "sona": "kuuluma",
+   "vene": "принадлежать", "vihje": "кому-л., вещь",
+   "lause": "See auto kuulub minu vennale.",
+   "lauseVene": "Эта машина принадлежит моему брату."}
 ]}
 ```
 
@@ -198,7 +232,7 @@ case *ending*, not the word, with exactly one `c1`.
 | `tekst`     | sentence with the ending clozed (first field): `Ta suhtub oma töö{{c1::sse}} väga tõsiselt.` |
 | `vene`      | Russian meaning, with the government: `относиться к чему-л.` |
 | `markus`    | free note (optional) |
-| `rektsioon`, `meta` | computed by the skill's `build.py` |
+| `rektsioon`, `meta` | optional; not computed by this tool |
 
 This note type has no `Sõna` field, so don't include a `sona` key; it would
 be rejected.

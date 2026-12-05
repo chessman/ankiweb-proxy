@@ -35,6 +35,11 @@ from anki.collection import Collection
 from anki.notes import Note as AnkiNote
 from anki.stdmodels import StockNotetypeKind, _get_stock_notetype
 
+try:
+    from enrich import ENRICHERS
+except ImportError:  # estnltk not installed: computed fields stay empty
+    ENRICHERS = {}
+
 ChangesRequired = sync_pb2.SyncCollectionResponse.ChangesRequired
 
 # CSV "type" -> (note type name, stock kind used if that note type is missing)
@@ -187,8 +192,9 @@ def find_notetype(col: Collection, note: Note) -> dict | None:
     return nt
 
 
-def build_note(col: Collection, note: Note) -> AnkiNote:
-    """Turn a Note into an unsaved Anki note, or raise ValueError."""
+def build_note(col: Collection, note: Note, warn=print) -> tuple[AnkiNote, list[int]]:
+    """Turn a Note into an unsaved Anki note, or raise ValueError. Also returns
+    the indices of the fields the input set (computed fields excluded)."""
     nt = find_notetype(col, note)
     if nt is None:
         raise ValueError(f"note type {note.notetype!r} does not exist in the collection")
@@ -209,17 +215,24 @@ def build_note(col: Collection, note: Note) -> AnkiNote:
             anki_note.fields[index[norm(key)]] = value
     if not anki_note.fields[0]:
         raise ValueError(f"first field {names[0]!r} is empty")
+    # Identity comes from the input, before computed fields are filled.
+    given = [i for i, v in enumerate(anki_note.fields) if v]
     key = "\x1f".join([note.deck, nt["name"], *anki_note.fields]).encode()
     anki_note.guid = "awp" + hashlib.sha256(key).hexdigest()[:20]
     anki_note.tags = [*note.tags, DEFAULT_TAG]
-    return anki_note
+
+    enricher = ENRICHERS.get(norm(nt["name"]))
+    if enricher:
+        values = dict(zip(names, anki_note.fields))
+        enricher(values, warn)
+        anki_note.fields = [values[n] for n in names]
+    return anki_note, given
 
 
-def is_duplicate(col: Collection, anki_note: AnkiNote) -> bool:
+def is_duplicate(col: Collection, anki_note: AnkiNote, given: list[int]) -> bool:
     """An existing note of the same type whose first field and every other
     field given in the file are equal (e.g. same word and same gloss). Several
     senses of one word differ in the gloss, so they are not duplicates."""
-    given = [i for i, v in enumerate(anki_note.fields) if v]
     rows = col.db.list("select flds from notes where mid = ?", anki_note.mid)
     for flds in rows:
         existing = flds.split("\x1f")
@@ -229,31 +242,39 @@ def is_duplicate(col: Collection, anki_note: AnkiNote) -> bool:
 
 
 def add_notes(col: Collection, notes: list[Note], quiet: bool = False) -> tuple[int, int]:
-    built: list[tuple[Note, AnkiNote]] = []
+    """Add notes; unless quiet, print each note with all its fields."""
+    built: list[tuple[Note, AnkiNote, list[int]]] = []
     errors: list[str] = []
+    warnings: list[str] = []
     for note in notes:
         try:
-            built.append((note, build_note(col, note)))
+            anki_note, given = build_note(col, note, warn=lambda m, w=note.where: warnings.append(f"{w}: {m}"))
+            built.append((note, anki_note, given))
         except ValueError as e:
             errors.append(f"{note.where}: {e}")
     if errors:  # all-or-nothing: nothing is added, nothing is uploaded
         raise SystemExit("Cannot add notes, nothing was uploaded:\n  " + "\n  ".join(errors))
+    if warnings:
+        print(f"{len(warnings)} warning(s)" + ("" if quiet else ":\n  " + "\n  ".join(warnings)))
 
     added = skipped = 0
-    for note, anki_note in built:
+    for note, anki_note, given in built:
         if col.db.scalar("select id from notes where guid = ?", anki_note.guid):
             reason = "added before by this tool"
-        elif is_duplicate(col, anki_note):
+        elif is_duplicate(col, anki_note, given):
             reason = "an equal note already exists"
         else:
             col.add_note(anki_note, col.decks.id(note.deck, create=True))
+            added += 1
             if not quiet:
                 print(f"  add  {note.label()}")
-            added += 1
+                for name, value in anki_note.items():
+                    if value:
+                        print(f"         {name}: {value}")
             continue
+        skipped += 1
         if not quiet:
             print(f"  skip {note.label()} ({reason})")
-        skipped += 1
     return added, skipped
 
 

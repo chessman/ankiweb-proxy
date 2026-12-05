@@ -7,7 +7,7 @@ Flow:
      collection into it (this script never does a full upload, so it cannot
      overwrite what is on AnkiWeb).
   3. Add the notes from the given files. Notes that already exist are skipped
-     (same note type and same first two fields, e.g. word + gloss).
+     (same note type and equal fields, e.g. same word and gloss).
   4. Do a normal (incremental) sync, which uploads only the new notes.
 
 File formats are documented in README.md:
@@ -169,10 +169,15 @@ def print_notetypes(col: Collection) -> None:
 
 def find_notetype(col: Collection, note: Note) -> dict | None:
     nt = col.models.by_name(note.notetype)
-    if nt is None:  # tolerate case/accent differences: "sona" finds "Sõna"
-        matches = [m for m in col.models.all() if norm(m["name"]) == norm(note.notetype)]
-        if len(matches) == 1:
-            nt = matches[0]
+    if nt is None:
+        # Tolerate case/accent differences ("sona" finds "Sõna"), then allow a
+        # unique suffix ("sõna" finds "Eesti sõna", "rektsioon" "Eesti rektsioon").
+        want = norm(note.notetype)
+        for test in (lambda n: n == want, lambda n: n.endswith(want)):
+            matches = [m for m in col.models.all() if test(norm(m["name"]))]
+            if len(matches) == 1:
+                nt = matches[0]
+                break
     if nt is None and note.stock is not None:
         print(f"Note type {note.notetype!r} not found, creating it")
         stock = _get_stock_notetype(col, note.stock)
@@ -204,20 +209,23 @@ def build_note(col: Collection, note: Note) -> AnkiNote:
             anki_note.fields[index[norm(key)]] = value
     if not anki_note.fields[0]:
         raise ValueError(f"first field {names[0]!r} is empty")
-    # Identity = note type + first two fields (word + gloss), so several senses
-    # of one word, which share the first field, are separate notes.
-    key = "\x1f".join([note.deck, nt["name"], *anki_note.fields[:2]]).encode()
+    key = "\x1f".join([note.deck, nt["name"], *anki_note.fields]).encode()
     anki_note.guid = "awp" + hashlib.sha256(key).hexdigest()[:20]
     anki_note.tags = [*note.tags, DEFAULT_TAG]
     return anki_note
 
 
 def is_duplicate(col: Collection, anki_note: AnkiNote) -> bool:
-    """Same note type and same first two fields as an existing note (e.g. one
-    added from desktop Anki)."""
-    key = anki_note.fields[:2]
+    """An existing note of the same type whose first field and every other
+    field given in the file are equal (e.g. same word and same gloss). Several
+    senses of one word differ in the gloss, so they are not duplicates."""
+    given = [i for i, v in enumerate(anki_note.fields) if v]
     rows = col.db.list("select flds from notes where mid = ?", anki_note.mid)
-    return any(flds.split("\x1f")[:2] == key for flds in rows)
+    for flds in rows:
+        existing = flds.split("\x1f")
+        if all(i < len(existing) and existing[i] == anki_note.fields[i] for i in given):
+            return True
+    return False
 
 
 def add_notes(col: Collection, notes: list[Note]) -> tuple[int, int]:
@@ -236,7 +244,7 @@ def add_notes(col: Collection, notes: list[Note]) -> tuple[int, int]:
         if col.db.scalar("select id from notes where guid = ?", anki_note.guid):
             reason = "added before by this tool"
         elif is_duplicate(col, anki_note):
-            reason = "a note of this type with the same first two fields exists"
+            reason = "an equal note already exists"
         else:
             col.add_note(anki_note, col.decks.id(note.deck, create=True))
             print(f"  add  {note.label()}")

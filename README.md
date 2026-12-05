@@ -7,7 +7,7 @@ needed.
 
 - [Setup](#setup-once)
 - [Adding cards via GitHub Actions](#adding-cards-via-github-actions)
-- [Card formats](#card-formats): [CSV](#csv-simple-cards), [JSON](#json-any-note-type), [`sõna`](#sõna-notes-estonian-vocabulary), [`rektsioon`](#rektsioon-notes)
+- [Card formats](#card-formats): [CSV](#csv-simple-cards), [JSON](#json-any-note-type), [your note types](#your-note-types)
 - [Safety](#safety)
 
 ## Setup (once)
@@ -112,33 +112,53 @@ For your own note types. Fields are given by name.
 - `tags`, optional per note: list or space-separated string.
 - Every other key is a field of that note type.
 
-**Name matching** ignores case, accents and punctuation, so `sona` matches
-`Sõna`, `markus` matches `Märkus`, and `lauseVene` matches `LauseVene`. A key
-that matches no field is an error; the message lists the note type's real
-fields. Fields you leave out stay empty. The first field must not be empty.
+**Name matching** ignores case, accents and punctuation:
+- Fields: `sona` matches `Sõna`, `markus` matches `Märkus`, `lauseVene`
+  matches `LauseVene`.
+- Note types: an exact match first, then a unique ending, so `sõna` finds
+  **Eesti sõna** and `rektsioon` finds **Eesti rektsioon**.
+
+A key that matches no field is an error, and the message lists the note
+type's real fields. Fields you leave out stay empty. The first field must not
+be empty.
 
 **Values:** text or numbers. `true` becomes `1`; `false` and `null` become
 empty.
 
-A bare list `[{...}, {...}]` also works. Files produced by the
-`estonian-anki` skill's `build.py` (`batches/*.build.json`) have this shape
-and can be dropped into `cards/inbox/` as they are.
+A bare list `[{...}, {...}]` also works. A **dry run** prints every note type
+in your collection with its fields.
 
-### `sõna` notes (Estonian vocabulary)
+### Your note types
 
-One sense of one Estonian word, prompted from Russian. Written by the
-`estonian-anki` skill. Fields:
+From the collection on AnkiWeb (as of the last dry run):
+
+| note type | fields |
+|-----------|--------|
+| Eesti sõna | Sõna, Vormid, Vene, Vihje, Lause, LauseAuk, LauseVene, Rektsioon, Märkus, Meta, Heli, Passiivne, Raske |
+| Eesti rektsioon | Tekst, Rektsioon, Vene, Märkus, Meta |
+| Eesti osastav | Sõna, Omastav, OsSg, OsMitm, TunnusSg, TunnusMitm, EkiRida, KõikMitm, Tüüp, Tüübisõna, Inglise, UtSg, UtMitm |
+| Eesti | Nimetav (MA-inf), Omastav (DA-inf), Osastav (olevik), Vene, Näide |
+| English | English, Definition, Example, Source, Russian |
+| Basic (and reversed card), Basic (optional reversed card), Cloze, Image Occlusion | built-in |
+
+### `Eesti sõna` notes (Estonian vocabulary)
+
+One sense of one Estonian word, prompted from Russian. These are the notes
+the `estonian-anki` skill writes (`"type": "sõna"`).
 
 | key | written by | meaning |
 |-----|------------|---------|
-| `sona`      | you | Estonian lemma (first field; `sona` + `vene` identify the note) |
+| `sona`      | you | Estonian lemma (first field) |
 | `vene`      | you | Russian gloss, one sense |
 | `vihje`     | you | 2–3 word cue that makes the Russian prompt unambiguous (sense, domain, typical object) |
 | `lause`     | you | example sentence, ≤12 words, target word inflected |
 | `lauseVene` | you | Russian translation of the sentence |
 | `markus`    | you | free note (optional) |
 | `passiivne` | you | `true` for recognise-only words (bureaucratic, legal, literary) |
-| `vormid`, `rektsioon`, `meta`, `lauseAuk` | `build.py` | computed from the lexicon; don't write by hand |
+| `vormid`, `lauseAuk`, `rektsioon`, `meta` | `build.py` | computed from the lexicon by the skill; don't write by hand |
+| `heli`, `raske` | | audio / difficulty flag; not set by this tool |
+
+Without the skill's `build.py`, the computed fields stay empty.
 
 ```json
 {"deck": "Eesti", "notes": [
@@ -150,38 +170,38 @@ One sense of one Estonian word, prompted from Russian. Written by the
 ]}
 ```
 
-### `rektsioon` notes
+### `Eesti rektsioon` notes
 
 A cloze card for a word whose case government has to be learned. Hide the
 case *ending*, not the word, with exactly one `c1`.
 
 | key | meaning |
 |-----|---------|
-| `sona`  | the governing word |
-| `tekst` | sentence with the ending clozed: `Ta suhtub oma töö{{c1::sse}} väga tõsiselt.` |
-| `vene`  | Russian meaning, with the government: `относиться к чему-л.` |
-| `markus`| free note (optional) |
+| `tekst`     | sentence with the ending clozed (first field): `Ta suhtub oma töö{{c1::sse}} väga tõsiselt.` |
+| `vene`      | Russian meaning, with the government: `относиться к чему-л.` |
+| `markus`    | free note (optional) |
+| `rektsioon`, `meta` | computed by the skill's `build.py` |
+
+This note type has no `Sõna` field, so don't include a `sona` key; it would
+be rejected.
 
 ```json
 {"deck": "Eesti", "notes": [
-  {"type": "rektsioon", "sona": "suhtuma",
+  {"type": "rektsioon",
    "tekst": "Ta suhtub oma töö{{c1::sse}} väga tõsiselt.",
    "vene": "относиться к чему-л.", "markus": ""}
 ]}
 ```
-
-The exact field names of `sõna` and `rektsioon` come from your collection; run
-a dry run to see them.
 
 ## Safety
 
 - **Never overwrites AnkiWeb.** The script only ever downloads a full
   collection. If AnkiWeb asks for a full sync after notes are added, the run
   stops without uploading.
-- **No duplicates.** A note is skipped if a note of the same type with the
-  same first two fields already exists, e.g. the same word *and* gloss. This
-  catches notes added from desktop Anki too, while several senses of one word
-  (same `sona`, different `vene`) can still coexist.
+- **No duplicates.** A note is skipped if a note of the same type already
+  has the same first field and the same value in every field the file sets.
+  This also catches notes added from desktop Anki. Two senses of one word
+  differ in `vene`, so both are added.
 - **Edits don't propagate.** Changing a file that was already uploaded
   doesn't update the note; edit it in Anki.
 - **One run at a time.** Runs are queued. Avoid editing in Anki at the exact

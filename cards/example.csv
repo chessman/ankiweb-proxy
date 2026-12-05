@@ -1,0 +1,4 @@
+deck,front,back,tags,type
+Example,What is the capital of Estonia?,Tallinn,geography,basic
+Example::Words,tere,hello,estonian,reverse
+Example,"The {{c1::Baltic}} Sea borders Estonia.",,geography,cloze

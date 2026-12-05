@@ -1,0 +1,67 @@
+name: Upload cards to AnkiWeb
+
+on:
+  push:
+    paths:
+      - "cards/inbox/*.csv"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Download and add cards locally, but do not upload"
+        type: boolean
+        default: false
+
+# Never run two syncs against the same AnkiWeb account at once.
+concurrency:
+  group: ankiweb-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write # to move uploaded files from cards/inbox to cards/done
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find card files
+        id: files
+        run: |
+          shopt -s nullglob
+          files=(cards/inbox/*.csv)
+          echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
+          echo "list=${files[*]}" >> "$GITHUB_OUTPUT"
+          echo "Found ${#files[@]} file(s): ${files[*]}"
+
+      - uses: actions/setup-python@v5
+        if: steps.files.outputs.count != '0'
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        if: steps.files.outputs.count != '0'
+        run: pip install -r requirements.txt
+
+      - name: Upload to AnkiWeb
+        if: steps.files.outputs.count != '0'
+        env:
+          ANKIWEB_USER: ${{ secrets.ANKIWEB_USER }}
+          ANKIWEB_PASS: ${{ secrets.ANKIWEB_PASS }}
+        run: |
+          python scripts/ankiweb_sync.py ${{ inputs.dry_run && '--dry-run' || '' }} ${{ steps.files.outputs.list }}
+
+      - name: Move uploaded files to cards/done
+        if: steps.files.outputs.count != '0' && !inputs.dry_run
+        run: |
+          dest="cards/done/$(date -u +%Y-%m-%d)"
+          mkdir -p "$dest"
+          for f in ${{ steps.files.outputs.list }}; do
+            git mv "$f" "$dest/$(date -u +%H%M%S)-$(basename "$f")"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Uploaded cards to AnkiWeb (run ${{ github.run_id }})"
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
